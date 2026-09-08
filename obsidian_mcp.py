@@ -63,6 +63,84 @@ def _iter_notes(root: Path):
         yield p
 
 
+def _iter_headings(lines: list[str]):
+    """
+    Yield (index, level, text) for every ATX heading, skipping fenced code blocks.
+
+    The fence tracking is not optional: notes here embed shell snippets whose
+    comment lines start with "#", and treating one as an H1 would silently put a
+    section boundary in the middle of a code block.
+    """
+    fence: str | None = None
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        if fence is not None:
+            if stripped.startswith(fence):
+                fence = None
+            continue
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fence = stripped[0] * 3
+            continue
+        if not stripped.startswith("#"):
+            continue
+        level = len(stripped) - len(stripped.lstrip("#"))
+        # An ATX heading needs whitespace after the hashes; "#hashtag" is not one.
+        if 1 <= level <= 6 and stripped[level:level + 1] in (" ", "\t"):
+            yield i, level, stripped[level:].strip()
+
+
+def _find_heading(lines: list[str], heading: str) -> tuple[int, int]:
+    """
+    Locate a heading by its text and return (index, level).
+
+    Tries exact match, then case-insensitive exact, then a unique
+    case-insensitive substring. Raises ValueError if that is not exactly one
+    heading -- guessing on an ambiguous match would edit the wrong section.
+    """
+    headings = list(_iter_headings(lines))
+    if not headings:
+        raise ValueError("The note contains no headings to patch.")
+
+    wanted = heading.strip().lstrip("#").strip()
+    for match_name, candidates in (
+        ("exact", [h for h in headings if h[2] == wanted]),
+        ("case-insensitive", [h for h in headings if h[2].lower() == wanted.lower()]),
+        ("substring", [h for h in headings if wanted.lower() in h[2].lower()]),
+    ):
+        if len(candidates) == 1:
+            index, level, _ = candidates[0]
+            return index, level
+        if len(candidates) > 1:
+            shown = "\n".join(f"  L{i + 1}: {'#' * lv} {t}" for i, lv, t in candidates[:10])
+            raise ValueError(
+                f"Ambiguous heading: {len(candidates)} {match_name} matches for "
+                f"{heading!r}. Pass more of the heading text.\n{shown}"
+            )
+
+    shown = "\n".join(f"  L{i + 1}: {'#' * lv} {t}" for i, lv, t in headings[:20])
+    raise ValueError(
+        f"No heading matched {heading!r}. First headings in the note:\n{shown}"
+    )
+
+
+def _section_end(lines: list[str], index: int, level: int) -> int:
+    """Index of the first line after the section -- the next heading at the same or higher level."""
+    for i, lv, _ in _iter_headings(lines):
+        if i > index and lv <= level:
+            return i
+    return len(lines)
+
+
+def _trim_blanks(block: list[str]) -> list[str]:
+    """Drop leading and trailing blank lines from a block."""
+    start, end = 0, len(block)
+    while start < end and not block[start].strip():
+        start += 1
+    while end > start and not block[end - 1].strip():
+        end -= 1
+    return block[start:end]
+
+
 # ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
@@ -173,6 +251,90 @@ def update_note(path: str, content: str) -> str:
         return f"Note not found (use create_note to make a new one): {path}"
     p.write_text(content, encoding="utf-8")
     return f"Updated {path} ({len(content)} chars)"
+
+
+@mcp.tool()
+def patch_note(
+    path: str,
+    heading: str,
+    content: str,
+    operation: str = "replace",
+    include_heading: bool = False,
+    dry_run: bool = False,
+) -> str:
+    """
+    Edit one section of a note in place, leaving the rest of the file untouched.
+
+    A section runs from its heading to the next heading at the same or higher
+    level. Use this instead of update_note whenever only part of a long note
+    changes -- update_note rewrites the whole file, which on a large note means
+    round-tripping every byte to change a few lines.
+
+    path:            vault-relative path to the note.
+    heading:         heading text to target, without the leading "#"s. Matched
+                     exactly, then case-insensitively, then as a unique
+                     substring; an ambiguous or missing match is an error that
+                     lists the candidates rather than a guess.
+    content:         the Markdown to write in.
+    operation:       "replace" (default), "append" (to the end of the section),
+                     or "prepend" (straight after the heading line).
+    include_heading: replace only -- also replace the heading line itself, so
+                     the heading can be renamed in the same call.
+    dry_run:         report what would change and write nothing.
+    """
+    if operation not in ("replace", "append", "prepend"):
+        return f"Unknown operation {operation!r}: expected replace, append or prepend."
+
+    p = _resolve(_ensure_md(path))
+    if not p.is_file():
+        return f"Note not found: {path}"
+
+    # read_text normalises any CRLF to \n, and write_text translates back to the
+    # platform ending on the way out -- so on Windows the file stays CRLF without
+    # this code handling line endings itself. Incoming content is normalised too:
+    # a \r\n that survived into the string would be written out as \r\r\n.
+    lines = p.read_text(encoding="utf-8").split("\n")
+    new_block = _trim_blanks(content.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
+
+    try:
+        index, level = _find_heading(lines, heading)
+    except ValueError as exc:
+        return str(exc)
+
+    end = _section_end(lines, index, level)
+    heading_line = lines[index]
+    body = _trim_blanks(lines[index + 1:end])
+
+    if operation == "replace":
+        # Slicing up to `index` drops the heading line for include_heading, and
+        # up to `index + 1` keeps it -- so the heading needs no special handling.
+        start = index if include_heading else index + 1
+        updated = lines[:start] + new_block
+    elif operation == "append":
+        start = index + 1
+        updated = lines[:start] + body + new_block
+    else:  # prepend
+        start = index + 1
+        updated = lines[:start] + new_block + body
+
+    # One blank line before whatever follows, so repeated patches stay idempotent.
+    tail = lines[end:]
+    updated = updated + ([""] if tail else []) + tail
+
+    old_count = end - index
+    new_count = len(updated) - len(lines) + old_count
+    summary = (
+        f"{'Would patch' if dry_run else 'Patched'} {path}\n"
+        f"  heading: L{index + 1} {heading_line.strip()}\n"
+        f"  section: lines {index + 1}-{end} ({old_count} lines) -> {new_count} lines\n"
+        f"  operation: {operation}"
+        + (" (heading replaced)" if include_heading and operation == "replace" else "")
+    )
+    if dry_run:
+        return summary + "\n  (dry run -- nothing written)"
+
+    p.write_text("\n".join(updated), encoding="utf-8")
+    return summary
 
 
 @mcp.tool()
